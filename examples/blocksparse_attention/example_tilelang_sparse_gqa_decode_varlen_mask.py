@@ -81,7 +81,7 @@ def flashattn(batch, heads, heads_kv, dim, dim_v, block_N, block_H, num_stages, 
             start = blocks_per_split * sid + T.min(sid, remaining_blocks)
             has_valid_block = False
             for k in T.Pipelined(loop_range, num_stages=num_stages):
-                if block_mask[bid, hid, start + k]:
+                if block_mask[bid, cur_kv_head, start + k] and (start + k) * block_N < cache_seqlens[bid]:
                     has_valid_block = True
                     T.copy(K[bid, (start + k) * block_N : (start + k + 1) * block_N, cur_kv_head, :], K_shared)
                     T.clear(acc_s)
@@ -109,6 +109,8 @@ def flashattn(batch, heads, heads_kv, dim, dim_v, block_N, block_H, num_stages, 
                     acc_o[i, j] /= logsum[i]
                 for i in T.Parallel(block_H):
                     logsum[i] = T.log2(logsum[i]) + scores_max[i] * scale
+            else:
+                T.fill(logsum, -T.infinity(accum_dtype))
 
             # TODO(lei): Support T.Parallel(valid_block_H)
             for i in T.Parallel(block_H):
@@ -126,24 +128,19 @@ def flashattn(batch, heads, heads_kv, dim, dim_v, block_N, block_H, num_stages, 
             lse_logsum_local = T.alloc_var(accum_dtype)
             lse_max_local = T.alloc_var(accum_dtype)
             scale_local = T.alloc_var(accum_dtype)
-            max_split = T.alloc_var(T.int32)
 
             T.clear(lse_logsum_local)
             T.clear(o_accum_local)
             lse_max_local = -T.infinity(accum_dtype)
             for k in T.serial(num_split):
-                lse_local_split = glse[bz, by, k]
-                if lse_local_split != 0:
-                    max_split = k
-                    lse_max_local = T.max(lse_max_local, glse[bz, by, k])
+                lse_max_local = T.max(lse_max_local, glse[bz, by, k])
 
-            for k in T.Pipelined(num_split, num_stages=1):
-                if k <= max_split:
+            if lse_max_local != -T.infinity(accum_dtype):
+                for k in T.Pipelined(num_split, num_stages=1):
                     lse_local_split = glse[bz, by, k]
                     lse_logsum_local += T.exp2(lse_local_split - lse_max_local)
-            lse_logsum_local = T.log2(lse_logsum_local) + lse_max_local
-            for k in T.serial(num_split):
-                if k <= max_split:
+                lse_logsum_local = T.log2(lse_logsum_local) + lse_max_local
+                for k in T.serial(num_split):
                     for i in T.Parallel(dim_v):
                         po_local[i] = Output_partial[bz, by, k, i]
                     lse_local_split = glse[bz, by, k]
