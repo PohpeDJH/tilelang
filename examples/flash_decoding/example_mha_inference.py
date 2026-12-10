@@ -55,18 +55,20 @@ def flashattn(batch, heads, seqlen_q, seqlen_kv, dim, is_causal, block_M, block_
             T.fill(logsum, 0)
             T.fill(scores_max, -T.infinity(accum_dtype))
 
-            # TODO: Handle causal split case
-            loop_range = (
-                T.min(T.ceildiv(seqlen_kv, block_N), T.ceildiv((mid + 1) * block_M, block_N))
-                if is_causal
-                else T.ceildiv((seqlen_kv // num_split), block_N)
-            )
+            total_blocks = T.ceildiv(seqlen_kv, block_N)
+            if is_causal:
+                # TODO: Handle causal split case
+                split_start = (seqlen_kv // num_split) * sid
+                loop_range = T.min(total_blocks, T.ceildiv((mid + 1) * block_M, block_N))
+            else:
+                blocks_per_split = total_blocks // num_split
+                remaining_blocks = total_blocks % num_split
+                split_start = (blocks_per_split * sid + T.min(sid, remaining_blocks)) * block_N
+                loop_range = blocks_per_split + T.if_then_else(sid < remaining_blocks, 1, 0)
 
             for k in T.Pipelined(loop_range, num_stages=2):
-                T.copy(
-                    K[bid, (seqlen_kv // num_split) * sid + k * block_N : (seqlen_kv // num_split) * sid + (k + 1) * block_N, hid, :],
-                    K_shared,
-                )
+                block_start = split_start + k * block_N
+                T.copy(K[bid, block_start : block_start + block_N, hid, :], K_shared)
                 # TODO: Handle causal split case
                 if is_causal:
                     for i, j in T.Parallel(block_M, block_N):
@@ -74,6 +76,9 @@ def flashattn(batch, heads, seqlen_q, seqlen_kv, dim, is_causal, block_M, block_
                 else:
                     T.clear(acc_s)
                 T.gemm(Q_shared, K_shared, acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                if not is_causal and seqlen_kv % block_N:
+                    for i, j in T.Parallel(block_M, block_N):
+                        acc_s[i, j] = T.if_then_else(block_start + j < seqlen_kv, acc_s[i, j], -T.infinity(accum_dtype))
 
                 T.copy(scores_max, scores_max_prev)
                 T.fill(scores_max, -T.infinity(accum_dtype))
@@ -100,14 +105,11 @@ def flashattn(batch, heads, seqlen_q, seqlen_kv, dim, is_causal, block_M, block_
                 for i, j in T.Parallel(block_M, dim):
                     acc_o[i, j] *= scores_scale[i]
 
-                T.copy(
-                    V[bid, (seqlen_kv // num_split) * sid + k * block_N : (seqlen_kv // num_split) * sid + (k + 1) * block_N, hid, :],
-                    V_shared,
-                )
+                T.copy(V[bid, block_start : block_start + block_N, hid, :], V_shared)
                 T.gemm(acc_s_cast, V_shared, acc_o, policy=T.GemmWarpPolicy.FullRow)
 
             for i, j in T.Parallel(block_M, dim):
-                acc_o[i, j] /= logsum[i]
+                acc_o[i, j] = T.if_then_else(loop_range > 0, acc_o[i, j] / logsum[i], 0.0)
             for i in T.Parallel(block_M):
                 logsum[i] = T.log2(logsum[i]) + scores_max[i] * scale
             T.copy(logsum, glse[bid, hid, sid, mid * block_M : (mid + 1) * block_M])
