@@ -223,7 +223,7 @@ def test_varlen_decode_main(args):
     print("✅ All tests passed!")
 
 
-def speed_benchmark_decode_comparison(args):
+def speed_benchmark_decode_comparison(args, *, benchmark_ms=100):
     """Speed benchmark for decode kernel"""
     batch_size = args.batch_size
     q_heads = args.q_heads
@@ -276,10 +276,8 @@ def speed_benchmark_decode_comparison(args):
         tl_kernel(q_decode, k_varlen, v_varlen, cu_seqlens_k, sink)
 
     # Benchmark
-    print("⚡ Benchmarking Tilelang kernel (100 iterations)...")
-    tilelang_time = do_bench(
-        run_once,
-    )
+    print(f"⚡ Benchmarking Tilelang kernel (target timing window: {benchmark_ms} ms)...")
+    tilelang_time = do_bench(run_once, rep=benchmark_ms)
     print(f"Average decode kernel time Tilelang: {tilelang_time:.3f} ms")
 
 
@@ -312,8 +310,11 @@ if __name__ == "__main__":
     parser.add_argument("--test_varlen", action="store_true", help="Test with truly variable sequence lengths")
     parser.add_argument("--test_sink", action="store_true", help="Test with sink attention mechanism")
     parser.add_argument("--benchmark", action="store_true", help="Run speed benchmark")
+    parser.add_argument("--benchmark-ms", type=int, default=100, help="Target timing window in milliseconds (default: 100)")
     parser.add_argument("--num_split", type=int, default=1, choices=[1, 16], help="Number of splits")
     args = parser.parse_args()
+    if args.benchmark_ms <= 0:
+        parser.error("--benchmark-ms must be positive")
     args.test_sink = True
     args.test_varlen = True
     args.dtype = T.float16
@@ -324,4 +325,4 @@ if __name__ == "__main__":
     # else:
     #     test_varlen_decode_main(args)
 
-    speed_benchmark_decode_comparison(args)
+    speed_benchmark_decode_comparison(args, benchmark_ms=args.benchmark_ms)
